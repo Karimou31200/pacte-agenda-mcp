@@ -6,44 +6,35 @@ const { randomUUID } = require('crypto');
 
 // ── Config ─────────────────────────────────────────────────────────────────
 
-const PORT       = process.env.PORT       || 3000;
-const SECRET     = process.env.MCP_SECRET || '';  // set in Render env vars
-const FB_PROJECT = process.env.FB_PROJECT || 'pacte-agenda-6c7cf';
-const FB_API_KEY = process.env.FB_API_KEY || 'AIzaSyDt3DBRi_T6qoW14dpPXg1ZcVjVUV7RW6c';
+const PORT   = process.env.PORT       || 3000;
+const SECRET = process.env.MCP_SECRET || '';  // set in Render env vars
 
-// ── Firebase helpers ───────────────────────────────────────────────────────
+// ── Firebase Admin SDK ─────────────────────────────────────────────────────
 
-const FB_BASE = `https://firestore.googleapis.com/v1/projects/${FB_PROJECT}/databases/(default)/documents`;
-
-async function fbGet(docPath) {
-  const res = await fetch(`${FB_BASE}/${docPath}?key=${FB_API_KEY}`);
-  if (!res.ok) throw new Error(`Firebase GET ${res.status}: ${docPath}`);
-  return res.json();
-}
-
-// pacte/todos_pending = document unique avec champ "todos" (JSON array string)
-async function fbPatchDoc(docPath, fields) {
-  const res = await fetch(`${FB_BASE}/${docPath}?key=${FB_API_KEY}`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ fields })
-  });
-  if (!res.ok) {
-    const body = await res.text();
-    throw new Error(`Firebase PATCH ${res.status}: ${body.slice(0, 300)}`);
-  }
-  return res.json();
+const { initializeApp, cert } = require('firebase-admin/app');
+const { getFirestore }        = require('firebase-admin/firestore');
+let db;
+try {
+  const sa = process.env.FIREBASE_SERVICE_ACCOUNT;
+  if (!sa) throw new Error('FIREBASE_SERVICE_ACCOUNT manquant');
+  initializeApp({ credential: cert(JSON.parse(sa)) });
+  db = getFirestore();
+  console.log('[Firebase] Admin SDK initialisé');
+} catch (err) {
+  console.error('[Firebase] Erreur init Admin SDK:', err.message);
+  process.exit(1);
 }
 
 async function readPendingTodos() {
   try {
-    const doc = await fbGet('pacte/todos_pending');
-    return JSON.parse(doc.fields?.todos?.stringValue || '[]');
+    const doc = await db.collection('pacte').doc('todos_pending').get();
+    if (!doc.exists) return [];
+    return JSON.parse(doc.data().todos || '[]');
   } catch { return []; }
 }
 
 async function writePendingTodos(arr) {
-  await fbPatchDoc('pacte/todos_pending', { todos: { stringValue: JSON.stringify(arr) } });
+  await db.collection('pacte').doc('todos_pending').set({ todos: JSON.stringify(arr) });
 }
 
 let dataCache = null;
@@ -54,13 +45,13 @@ async function readData() {
   const now = Date.now();
   if (dataCache && now - cacheTime < CACHE_TTL) return dataCache;
 
-  const meta   = await fbGet('pacte/agenda');
-  const nChunks = parseInt(meta.fields?.chunks?.integerValue || '1');
+  const metaDoc = await db.collection('pacte').doc('agenda').get();
+  const nChunks = metaDoc.data()?.chunks || 1;
 
   let b64 = '';
   for (let i = 0; i < nChunks; i++) {
-    const chunk = await fbGet(`pacte/chunk_${i}`);
-    b64 += chunk.fields?.data?.stringValue || '';
+    const chunkDoc = await db.collection('pacte').doc(`chunk_${i}`).get();
+    b64 += chunkDoc.data()?.data || '';
   }
 
   const buf = await new Promise((resolve, reject) => {
@@ -225,7 +216,7 @@ async function callTool(name, args) {
     return [
       `Tâche ajoutée en file d'attente ✅`,
       `ID       : ${id}`,
-      `Texte    : ${todo.text}`,
+      `Texte    : ${todo.title}`,
       `Catégorie: ${CAT[cat]}`,
       `Priorité : ${prio}`,
       ``,
