@@ -204,13 +204,15 @@ async function callTool(name, args) {
     const prio = validPrios.includes(priority)  ? priority   : 'medium';
     const CAT  = { quotidien: 'Quotidien', idee_pro: 'Idée pro', prospection: 'Prospection' };
 
+    const CAT_MAP = { idee_pro: 'pro', prospection: 'pro', quotidien: 'other' };
     const id = randomUUID();
     const todo = {
       id,
-      text:      String(text).trim(),
+      title:     String(text).trim(),
+      done:      false,
       priority:  prio,
+      category:  CAT_MAP[cat] || 'other',
       categorie: cat,
-      completed: false,
       createdAt: new Date().toISOString(),
       source:    'remote'
     };
