@@ -11,13 +11,39 @@ const SECRET     = process.env.MCP_SECRET || '';  // set in Render env vars
 const FB_PROJECT = process.env.FB_PROJECT || 'pacte-agenda-6c7cf';
 const FB_API_KEY = process.env.FB_API_KEY || 'AIzaSyDt3DBRi_T6qoW14dpPXg1ZcVjVUV7RW6c';
 
-// ── Firebase reader ────────────────────────────────────────────────────────
+// ── Firebase helpers ───────────────────────────────────────────────────────
+
+const FB_BASE = `https://firestore.googleapis.com/v1/projects/${FB_PROJECT}/databases/(default)/documents`;
 
 async function fbGet(docPath) {
-  const url = `https://firestore.googleapis.com/v1/projects/${FB_PROJECT}/databases/(default)/documents/${docPath}?key=${FB_API_KEY}`;
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`Firebase ${res.status}: ${docPath}`);
+  const res = await fetch(`${FB_BASE}/${docPath}?key=${FB_API_KEY}`);
+  if (!res.ok) throw new Error(`Firebase GET ${res.status}: ${docPath}`);
   return res.json();
+}
+
+// pacte/todos_pending = document unique avec champ "todos" (JSON array string)
+async function fbPatchDoc(docPath, fields) {
+  const res = await fetch(`${FB_BASE}/${docPath}?key=${FB_API_KEY}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fields })
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Firebase PATCH ${res.status}: ${body.slice(0, 300)}`);
+  }
+  return res.json();
+}
+
+async function readPendingTodos() {
+  try {
+    const doc = await fbGet('pacte/todos_pending');
+    return JSON.parse(doc.fields?.todos?.stringValue || '[]');
+  } catch { return []; }
+}
+
+async function writePendingTodos(arr) {
+  await fbPatchDoc('pacte/todos_pending', { todos: { stringValue: JSON.stringify(arr) } });
 }
 
 let dataCache = null;
@@ -139,16 +165,70 @@ async function callTool(name, args) {
   }
 
   if (name === 'agenda_lire_todos') {
-    const { filtre = 'toutes' } = args || {};
+    const { filtre = 'toutes', categorie } = args || {};
+    const CAT = { quotidien: 'Quotidien', idee_pro: 'Idée pro', prospection: 'Prospection' };
+
     let todos = data.todos;
     if (filtre === 'en_cours')  todos = todos.filter(t => !t.completed);
     if (filtre === 'terminees') todos = todos.filter(t => t.completed);
-    if (!todos.length) return 'Aucune tâche.';
-    return todos.map(t => {
+    if (categorie) todos = todos.filter(t => (t.categorie || 'quotidien') === categorie);
+
+    // Tâches en file d'attente (document pacte/todos_pending)
+    let pending = await readPendingTodos();
+    if (categorie) pending = pending.filter(t => (t.categorie || 'quotidien') === categorie);
+
+    const lines = [];
+    for (const t of todos) {
       const s = t.completed ? '✅' : '⬜';
       const p = t.priority === 'high' ? '🔴' : t.priority === 'low' ? '🟢' : '🟡';
-      return `${s} ${p} ${t.text}`;
-    }).join('\n');
+      const cat = CAT[t.categorie || 'quotidien'] || 'Quotidien';
+      lines.push(`${s} ${p} [${cat}] ${t.text}`);
+    }
+    for (const t of pending) {
+      const p = t.priority === 'high' ? '🔴' : t.priority === 'low' ? '🟢' : '🟡';
+      const cat = CAT[t.categorie || 'quotidien'] || 'Quotidien';
+      lines.push(`⏳ ${p} [${cat}] ${t.text}  ← en attente de synchronisation`);
+    }
+
+    if (!lines.length) return 'Aucune tâche.';
+    return `${lines.length} tâche(s) :\n` + lines.join('\n');
+  }
+
+  if (name === 'agenda_ajouter_todo') {
+    const { text, priority = 'medium', categorie = 'quotidien' } = args || {};
+    if (!text) return 'Erreur: le texte de la tâche est obligatoire.';
+
+    const validCats  = ['quotidien', 'idee_pro', 'prospection'];
+    const validPrios = ['low', 'medium', 'high'];
+    const cat  = validCats.includes(categorie)  ? categorie  : 'quotidien';
+    const prio = validPrios.includes(priority)  ? priority   : 'medium';
+    const CAT  = { quotidien: 'Quotidien', idee_pro: 'Idée pro', prospection: 'Prospection' };
+
+    const id = randomUUID();
+    const todo = {
+      id,
+      text:      String(text).trim(),
+      priority:  prio,
+      categorie: cat,
+      completed: false,
+      createdAt: new Date().toISOString(),
+      source:    'remote'
+    };
+
+    // Lire la file, ajouter, réécrire (document unique pacte/todos_pending)
+    const pending = await readPendingTodos();
+    pending.push(todo);
+    await writePendingTodos(pending);
+
+    return [
+      `Tâche ajoutée en file d'attente ✅`,
+      `ID       : ${id}`,
+      `Texte    : ${todo.text}`,
+      `Catégorie: ${CAT[cat]}`,
+      `Priorité : ${prio}`,
+      ``,
+      `Elle sera intégrée à PACTE Agenda au prochain démarrage de l'application.`
+    ].join('\n');
   }
 
   return `Outil inconnu: ${name}`;
@@ -187,7 +267,7 @@ const TOOLS = [
   },
   {
     name: 'agenda_lire_todos',
-    description: 'Lit les tâches PACTE.',
+    description: 'Lit les tâches PACTE (locales + en attente de synchronisation).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -195,7 +275,25 @@ const TOOLS = [
           type: 'string',
           enum: ['toutes', 'en_cours', 'terminees'],
           description: '"toutes" (défaut), "en_cours" ou "terminees"'
+        },
+        categorie: {
+          type: 'string',
+          enum: ['quotidien', 'idee_pro', 'prospection'],
+          description: 'Filtre par catégorie (optionnel)'
         }
+      }
+    }
+  },
+  {
+    name: 'agenda_ajouter_todo',
+    description: 'Ajoute une tâche dans la file d\'attente. Elle sera intégrée à PACTE Agenda au prochain démarrage.',
+    inputSchema: {
+      type: 'object',
+      required: ['text'],
+      properties: {
+        text:      { type: 'string', description: 'Texte de la tâche (obligatoire)' },
+        priority:  { type: 'string', enum: ['low', 'medium', 'high'], description: 'Priorité (défaut: medium)' },
+        categorie: { type: 'string', enum: ['quotidien', 'idee_pro', 'prospection'], description: 'Catégorie (défaut: quotidien)' }
       }
     }
   }
