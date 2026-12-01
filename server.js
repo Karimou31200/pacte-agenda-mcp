@@ -11,17 +11,22 @@ const SECRET = process.env.MCP_SECRET || '';  // set in Render env vars
 
 // ── Firebase Admin SDK ─────────────────────────────────────────────────────
 
-const { initializeApp, cert } = require('firebase-admin/app');
-const { getFirestore }        = require('firebase-admin/firestore');
+const { Firestore } = require('@google-cloud/firestore');
 let db;
 try {
   const sa = process.env.FIREBASE_SERVICE_ACCOUNT;
   if (!sa) throw new Error('FIREBASE_SERVICE_ACCOUNT manquant');
-  initializeApp({ credential: cert(JSON.parse(sa)) });
-  db = getFirestore();
-  console.log('[Firebase] Admin SDK initialisé');
+  const serviceAccount = JSON.parse(sa);
+  db = new Firestore({
+    projectId: serviceAccount.project_id,
+    credentials: {
+      client_email: serviceAccount.client_email,
+      private_key:  serviceAccount.private_key
+    }
+  });
+  console.log('[Firebase] Firestore initialisé (projet:', serviceAccount.project_id + ')');
 } catch (err) {
-  console.error('[Firebase] Erreur init Admin SDK:', err.message);
+  console.error('[Firebase] Erreur init Firestore:', err.message);
   process.exit(1);
 }
 
@@ -62,10 +67,67 @@ async function readData() {
   dataCache = {
     items:      Array.isArray(data.items)      ? data.items      : [],
     todos:      Array.isArray(data.todos)       ? data.todos      : [],
-    organismes: Array.isArray(data.organismes)  ? data.organismes : []
+    organismes: Array.isArray(data.organismes)  ? data.organismes : [],
+    listes:     data.listes && typeof data.listes === 'object' ? data.listes : {}
   };
   cacheTime = now;
   return dataCache;
+}
+
+// ── Todo categories (synced with mcp-server.js) ────────────────────────────
+
+const TODO_CATS = {
+  pro: {
+    label: 'Pro',
+    categories: [
+      { id: 'idees_applis',      label: "Idées d'applis" },
+      { id: 'prospection',       label: 'Prospection' },
+      { id: 'formations',        label: 'Formations' },
+      { id: 'administratif_pro', label: 'Administratif' },
+      { id: 'autres_pro',        label: 'Autres pro' }
+    ]
+  },
+  perso: {
+    label: 'Perso',
+    categories: [
+      { id: 'maison',              label: 'Maison' },
+      { id: 'courses_generales',   label: 'Courses générales', type: 'liste' },
+      { id: 'courses_action',      label: 'Courses Action',    type: 'liste' },
+      { id: 'administratif_perso', label: 'Administratif' },
+      { id: 'famille',             label: 'Famille' }
+    ]
+  }
+};
+
+const LISTE_CATS = new Set(['courses_generales', 'courses_action']);
+
+function getCatLabel(categorie) {
+  if (!categorie) return 'À classer';
+  for (const dom of Object.values(TODO_CATS)) {
+    const c = dom.categories.find(x => x.id === categorie);
+    if (c) return c.label;
+  }
+  return categorie;
+}
+
+function migrateTodo(t) {
+  if (t.domaine) return t;
+  const OLD_MAP = {
+    idee_pro:    { domaine: 'pro',   categorie: 'idees_applis' },
+    prospection: { domaine: 'pro',   categorie: 'prospection'  },
+    quotidien:   { domaine: 'perso', categorie: ''             }
+  };
+  const m = OLD_MAP[t.categorie] || { domaine: 'perso', categorie: '' };
+  return { ...t, domaine: m.domaine, categorie: m.categorie };
+}
+
+function inferDomaineCat(categorie, domaine) {
+  if (categorie) {
+    for (const [dKey, dom] of Object.entries(TODO_CATS)) {
+      if (dom.categories.find(c => c.id === categorie)) return { domaine: dKey, categorie };
+    }
+  }
+  return { domaine: domaine || 'perso', categorie: categorie || '' };
 }
 
 // ── Tool logic (same as local mcp-server.js) ───────────────────────────────
@@ -156,72 +218,125 @@ async function callTool(name, args) {
   }
 
   if (name === 'agenda_lire_todos') {
-    const { filtre = 'toutes', categorie } = args || {};
-    const CAT = { quotidien: 'Quotidien', idee_pro: 'Idée pro', prospection: 'Prospection' };
+    const { filtre = 'toutes', domaine: filterDomaine } = args || {};
+    const listes = data.listes || {};
 
-    let todos = data.todos;
-    if (filtre === 'en_cours')  todos = todos.filter(t => !t.completed);
-    if (filtre === 'terminees') todos = todos.filter(t => t.completed);
-    if (categorie) todos = todos.filter(t => (t.categorie || 'quotidien') === categorie);
-
-    // Tâches en file d'attente (document pacte/todos_pending)
-    let pending = await readPendingTodos();
-    if (categorie) pending = pending.filter(t => (t.categorie || 'quotidien') === categorie);
+    let todos = data.todos.map(migrateTodo);
+    if (filtre === 'en_cours')  todos = todos.filter(t => !(t.done || t.completed));
+    if (filtre === 'terminees') todos = todos.filter(t =>   t.done || t.completed);
+    if (filterDomaine) todos = todos.filter(t => t.domaine === filterDomaine);
 
     const lines = [];
-    for (const t of todos) {
-      const s = t.completed ? '✅' : '⬜';
-      const p = t.priority === 'high' ? '🔴' : t.priority === 'low' ? '🟢' : '🟡';
-      const cat = CAT[t.categorie || 'quotidien'] || 'Quotidien';
-      lines.push(`${s} ${p} [${cat}] ${t.text}`);
-    }
-    for (const t of pending) {
-      const p = t.priority === 'high' ? '🔴' : t.priority === 'low' ? '🟢' : '🟡';
-      const cat = CAT[t.categorie || 'quotidien'] || 'Quotidien';
-      lines.push(`⏳ ${p} [${cat}] ${t.text}  ← en attente de synchronisation`);
+    for (const [dKey, dom] of Object.entries(TODO_CATS)) {
+      if (filterDomaine && dKey !== filterDomaine) continue;
+      const domTodos = todos.filter(t => t.domaine === dKey);
+      const entries = [];
+
+      for (const cat of dom.categories) {
+        if (LISTE_CATS.has(cat.id)) {
+          const articles = (listes[cat.id]?.articles) || [];
+          if (articles.length > 0) {
+            entries.push(`  [LISTE] ${cat.label} (${articles.length} article${articles.length > 1 ? 's' : ''})`);
+            for (const a of articles) entries.push(`    ${a.checked ? '✅' : '☐'} [${a.id}] ${a.text}`);
+          }
+        } else {
+          const catTodos = domTodos.filter(t => t.categorie === cat.id);
+          if (catTodos.length > 0) {
+            entries.push(`  [${cat.label}]`);
+            for (const t of catTodos) {
+              const s = (t.done || t.completed) ? '✅' : '⬜';
+              const p = t.priority === 'high' ? '🔴' : t.priority === 'low' ? '🟢' : '🟡';
+              entries.push(`    ${s} ${p} [${t.id}] ${t.title || t.text || '(sans texte)'}`);
+            }
+          }
+        }
+      }
+      const uncatTodos = domTodos.filter(t => !t.categorie);
+      if (uncatTodos.length > 0) {
+        entries.push(`  [À classer]`);
+        for (const t of uncatTodos) {
+          const s = (t.done || t.completed) ? '✅' : '⬜';
+          const p = t.priority === 'high' ? '🔴' : t.priority === 'low' ? '🟢' : '🟡';
+          entries.push(`    ${s} ${p} [${t.id}] ${t.title || t.text || '(sans texte)'}`);
+        }
+      }
+      if (entries.length > 0) { lines.push(`\n── ${dom.label.toUpperCase()} ──`); lines.push(...entries); }
     }
 
-    if (!lines.length) return 'Aucune tâche.';
-    return `${lines.length} tâche(s) :\n` + lines.join('\n');
+    if (!lines.length) return 'Aucune tâche ou liste trouvée.';
+    const totalEnCours = todos.filter(t => !(t.done || t.completed)).length;
+    return `${totalEnCours} tâche(s) en cours :\n` + lines.join('\n');
   }
 
   if (name === 'agenda_ajouter_todo') {
-    const { text, priority = 'medium', categorie = 'quotidien' } = args || {};
+    const { text, priority = 'medium', domaine: rawDomaine, categorie: rawCategorie } = args || {};
     if (!text) return 'Erreur: le texte de la tâche est obligatoire.';
 
-    const validCats  = ['quotidien', 'idee_pro', 'prospection'];
     const validPrios = ['low', 'medium', 'high'];
-    const cat  = validCats.includes(categorie)  ? categorie  : 'quotidien';
-    const prio = validPrios.includes(priority)  ? priority   : 'medium';
-    const CAT  = { quotidien: 'Quotidien', idee_pro: 'Idée pro', prospection: 'Prospection' };
+    const prio = validPrios.includes(priority) ? priority : 'medium';
+    const { domaine, categorie } = inferDomaineCat(rawCategorie, rawDomaine);
 
-    const CAT_MAP = { idee_pro: 'pro', prospection: 'pro', quotidien: 'other' };
     const id = randomUUID();
-    const todo = {
-      id,
-      title:     String(text).trim(),
-      done:      false,
-      priority:  prio,
-      category:  CAT_MAP[cat] || 'other',
-      categorie: cat,
-      createdAt: new Date().toISOString(),
-      source:    'remote'
-    };
+    const op = { type: 'todo', id, text: String(text).trim(), domaine, categorie, priority: prio, createdAt: new Date().toISOString(), source: 'remote' };
 
-    // Lire la file, ajouter, réécrire (document unique pacte/todos_pending)
     const pending = await readPendingTodos();
-    pending.push(todo);
+    pending.push(op);
     await writePendingTodos(pending);
 
     return [
       `Tâche ajoutée en file d'attente ✅`,
       `ID       : ${id}`,
-      `Texte    : ${todo.title}`,
-      `Catégorie: ${CAT[cat]}`,
+      `Texte    : ${op.text}`,
+      `Domaine  : ${TODO_CATS[domaine]?.label || domaine}`,
+      `Catégorie: ${getCatLabel(categorie)}`,
       `Priorité : ${prio}`,
       ``,
       `Elle sera intégrée à PACTE Agenda au prochain démarrage de l'application.`
     ].join('\n');
+  }
+
+  if (name === 'agenda_ajouter_article') {
+    const { categorie, articles } = args || {};
+    if (!LISTE_CATS.has(categorie)) return 'Erreur: catégorie doit être "courses_generales" ou "courses_action".';
+    if (!Array.isArray(articles) || articles.length === 0) return 'Erreur: au moins un article requis.';
+
+    const newArticles = articles.map(txt => ({
+      id: randomUUID(), text: String(txt).trim(), addedAt: new Date().toISOString()
+    })).filter(a => a.text);
+
+    const op = { type: 'articles', categorie, articles: newArticles, createdAt: new Date().toISOString() };
+    const pending = await readPendingTodos();
+    pending.push(op);
+    await writePendingTodos(pending);
+
+    return `${newArticles.length} article(s) ajouté(s) à "${getCatLabel(categorie)}" en file d'attente :\n` +
+      newArticles.map(a => `  • ${a.text}`).join('\n') +
+      `\n\nIls seront intégrés à PACTE Agenda au prochain démarrage.`;
+  }
+
+  if (name === 'agenda_cocher_article') {
+    const { categorie, article_id, texte, cocher } = args || {};
+    if (!LISTE_CATS.has(categorie)) return 'Erreur: catégorie doit être "courses_generales" ou "courses_action".';
+    if (!article_id && !texte) return 'Erreur: article_id ou texte requis.';
+
+    const op = { type: 'cocher_article', categorie, article_id, texte, checked: cocher, createdAt: new Date().toISOString() };
+    const pending = await readPendingTodos();
+    pending.push(op);
+    await writePendingTodos(pending);
+
+    return `Opération enregistrée en file d'attente pour "${getCatLabel(categorie)}".\nElle sera appliquée au prochain démarrage de PACTE Agenda.`;
+  }
+
+  if (name === 'agenda_lire_categories') {
+    const lines = ['Catégories de tâches PACTE :\n'];
+    for (const [dKey, dom] of Object.entries(TODO_CATS)) {
+      lines.push(`${dom.label} (domaine="${dKey}") :`);
+      for (const cat of dom.categories) {
+        const type = cat.type === 'liste' ? ' [LISTE DE COURSES]' : '';
+        lines.push(`  • ${cat.label} (categorie="${cat.id}")${type}`);
+      }
+    }
+    return lines.join('\n');
   }
 
   return `Outil inconnu: ${name}`;
@@ -260,35 +375,59 @@ const TOOLS = [
   },
   {
     name: 'agenda_lire_todos',
-    description: 'Lit les tâches PACTE (locales + en attente de synchronisation).',
+    description: 'Lit les tâches PACTE groupées par domaine (pro/perso) et catégorie. Affiche aussi les listes de courses.',
     inputSchema: {
       type: 'object',
       properties: {
-        filtre: {
-          type: 'string',
-          enum: ['toutes', 'en_cours', 'terminees'],
-          description: '"toutes" (défaut), "en_cours" ou "terminees"'
-        },
-        categorie: {
-          type: 'string',
-          enum: ['quotidien', 'idee_pro', 'prospection'],
-          description: 'Filtre par catégorie (optionnel)'
-        }
+        filtre: { type: 'string', enum: ['toutes', 'en_cours', 'terminees'], description: '"toutes" (défaut), "en_cours", "terminees"' },
+        domaine: { type: 'string', enum: ['pro', 'perso'], description: 'Filtrer par domaine (optionnel)' }
       }
     }
   },
   {
     name: 'agenda_ajouter_todo',
-    description: 'Ajoute une tâche dans la file d\'attente. Elle sera intégrée à PACTE Agenda au prochain démarrage.',
+    description: 'Ajoute une tâche en file d\'attente. Pro: idees_applis, prospection, formations, administratif_pro, autres_pro. Perso: maison, administratif_perso, famille. Pour les listes de courses, utiliser agenda_ajouter_article.',
     inputSchema: {
       type: 'object',
       required: ['text'],
       properties: {
-        text:      { type: 'string', description: 'Texte de la tâche (obligatoire)' },
+        text:      { type: 'string', description: 'Texte de la tâche' },
         priority:  { type: 'string', enum: ['low', 'medium', 'high'], description: 'Priorité (défaut: medium)' },
-        categorie: { type: 'string', enum: ['quotidien', 'idee_pro', 'prospection'], description: 'Catégorie (défaut: quotidien)' }
+        domaine:   { type: 'string', enum: ['pro', 'perso'], description: 'Domaine (infère depuis la catégorie si absent)' },
+        categorie: { type: 'string', description: 'Catégorie (voir description). Vide = "À classer"' }
       }
     }
+  },
+  {
+    name: 'agenda_ajouter_article',
+    description: 'Ajoute des articles à une liste de courses PACTE (courses_generales ou courses_action).',
+    inputSchema: {
+      type: 'object',
+      required: ['categorie', 'articles'],
+      properties: {
+        categorie: { type: 'string', enum: ['courses_generales', 'courses_action'], description: 'Liste cible' },
+        articles:  { type: 'array', items: { type: 'string' }, description: 'Articles à ajouter' }
+      }
+    }
+  },
+  {
+    name: 'agenda_cocher_article',
+    description: 'Coche ou décoche un article dans une liste de courses PACTE.',
+    inputSchema: {
+      type: 'object',
+      required: ['categorie'],
+      properties: {
+        categorie:  { type: 'string', enum: ['courses_generales', 'courses_action'] },
+        article_id: { type: 'string', description: "ID UUID de l'article (si connu)" },
+        texte:      { type: 'string', description: "Texte de l'article (si ID inconnu)" },
+        cocher:     { type: 'boolean', description: 'true = cocher, false = décocher (défaut: toggle)' }
+      }
+    }
+  },
+  {
+    name: 'agenda_lire_categories',
+    description: 'Retourne la configuration des catégories de tâches PACTE.',
+    inputSchema: { type: 'object', properties: {} }
   }
 ];
 
